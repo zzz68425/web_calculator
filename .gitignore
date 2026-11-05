@@ -10,8 +10,11 @@ wheels/
 .venv
 # 使用者用不到
 .env
+.postman
 logs/
+postman/
 *.db
 *.log
 *.json
 *.txt
+

@@ -1,11 +1,14 @@
 """Offline tests for the MerkleMap CT provider."""
 
 from datetime import datetime, timezone
+from threading import Event
 import unittest
+from unittest.mock import patch
 from typing import Any
 
 import requests
 
+from scanners import merklemap_provider
 from scanners.merklemap_provider import MerkleMapProvider
 from scanners.certificate_transparency import CertificateLookupError
 
@@ -205,6 +208,78 @@ class MerkleMapProviderTests(unittest.TestCase):
         with self.assertRaises(CertificateLookupError):
             provider.get_active_certificate_names("example.edu.tw", ["example.edu.tw"])
         self.assertNotIn("example.edu.tw", provider._certificate_cache)
+
+    def test_progress_is_logged_during_retry_wait_and_blocked_request(self) -> None:
+        retry_wait_logged = Event()
+        retry_request_logged = Event()
+        messages: list[str] = []
+        empty = _FakeResponse({"certificates": [], "has_next_page": False})
+
+        def capture_info(message, *args):
+            line = message % args if args else message
+            if line.startswith("[MerkleMap 進度]"):
+                messages.append(line)
+                if "等待重試" in line and "HTTP 429" in line:
+                    retry_wait_logged.set()
+                if "查詢中（第 2/3 次嘗試）" in line:
+                    retry_request_logged.set()
+
+        def wait_for_retry_log(_: float) -> None:
+            self.assertTrue(retry_wait_logged.wait(3), "Missing progress during retry wait")
+
+        provider = self._provider(
+            [
+                empty,
+                _FakeResponse({"certificates": [{"fingerprint_sha256": "first"}], "has_next_page": True}),
+                _FakeResponse({}, status_code=429, headers={"Retry-After": "2"}),
+                empty,
+            ],
+            sleeper=wait_for_retry_log,
+        )
+        fake_get = provider.session.get
+
+        def get_with_blocked_retry(url, **kwargs):
+            response = fake_get(url, **kwargs)
+            if len(provider.session.calls) == 4:
+                self.assertTrue(retry_request_logged.wait(3), "Missing progress during request")
+            return response
+
+        with (
+            patch.object(merklemap_provider, "_CERTIFICATE_PROGRESS_INTERVAL", 0.01),
+            patch.object(merklemap_provider.logger, "info", side_effect=capture_info),
+            patch.object(provider.session, "get", side_effect=get_with_blocked_retry),
+        ):
+            provider.get_active_certificate_names(
+                "example.edu.tw", ["a.example.edu.tw", "b.example.edu.tw"]
+            )
+
+        expected = "已處理 1/2（含失敗），目前主機=b.example.edu.tw，page=1，"
+        self.assertTrue(any(expected + "等待重試" in line and "HTTP 429" in line for line in messages))
+        self.assertTrue(any(expected + "查詢中（第 2/3 次嘗試）" in line for line in messages))
+
+    def test_repeated_certificate_page_only_fails_the_affected_hostname(self) -> None:
+        first = {"fingerprint_sha256": "first"}
+        second = {"fingerprint_sha256": "second"}
+        third = {"fingerprint_sha256": "third"}
+        active = {"fingerprint_sha256": "active", "not_after": "2027-01-01T00:00:00Z"}
+        provider = self._provider([
+            _FakeResponse({"certificates": [first, second], "has_next_page": True}),
+            _FakeResponse({"certificates": [second, third], "has_next_page": True}),
+            _FakeResponse({"certificates": [second, first], "has_next_page": True}),
+            _FakeResponse({"certificates": [active], "has_next_page": True}),
+            _FakeResponse({"certificates": [active], "has_next_page": False}),
+        ])
+        repeated, complete = "a.example.edu.tw", "b.example.edu.tw"
+
+        with self.assertRaises(CertificateLookupError) as raised:
+            provider.get_active_certificate_names("example.edu.tw", [repeated, complete])
+
+        self.assertEqual(set(raised.exception.failed_hostnames), {repeated})
+        self.assertIn("分頁重複（page=2）", raised.exception.failed_hostnames[repeated])
+        self.assertEqual(raised.exception.active_names, {complete})
+        self.assertEqual([call["params"]["page"] for call in provider.session.calls], [0, 1, 2, 0, 1])
+        self.assertNotIn(repeated, provider._certificate_cache)
+        self.assertEqual(provider._certificate_cache[complete], [active])
 
 
 if __name__ == "__main__":

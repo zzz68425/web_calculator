@@ -6,6 +6,7 @@ Shodan FQDN DNS 掃描器
 import shodan
 import time
 from typing import List, Set
+from scanners.shodan_client import ShodanClient
 from utils.logger import get_logger
 
 logger = get_logger("scanners.shodan_fqdn")
@@ -16,7 +17,7 @@ class ShodanFqdnScanner:
 
     def __init__(self, api_key: str, page_delay: float = 1.0):
         self.api_key = api_key
-        self.api = shodan.Shodan(api_key)
+        self.api = ShodanClient(api_key)
         self.page_delay = page_delay  # 每頁間延遲，避免過度頻繁
 
     def get_subdomains_with_a_record(self, domain: str, max_empty_pages: int = 3, max_pages: int = 100) -> List[dict]:
@@ -132,10 +133,6 @@ class ShodanFqdnScanner:
                         break
                     else:
                         logger.error(f"[Shodan DNS] API 錯誤（頁 {page}）: {e}")
-                        # API 錯誤時等待更久一點再重試
-                        if "rate limit" in str(e).lower():
-                            logger.info("[Shodan DNS] 命中速率限制，等待 5 秒...")
-                            time.sleep(5)
                         break
                 except Exception as e:
                     logger.error(f"[Shodan DNS] 未知錯誤（頁 {page}）: {e}")

@@ -11,6 +11,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Set, Optional, Dict, Any
 from scanners.base import BaseScanner
+from scanners.shodan_client import ShodanClient
 from models.website import ShodanResult
 from utils.logger import get_logger
 from database.repository import DatabaseManagerORM
@@ -73,7 +74,7 @@ class ShodanScanner(BaseScanner):
         retry_delay: float = 15,           # 新增：重試前延遲秒數
     ):
         super().__init__(api_key)
-        self.api = shodan.Shodan(api_key)
+        self.api = ShodanClient(api_key)
         self.db_manager = db_manager
         self.page_delay = page_delay
         self.max_pages = max_pages
@@ -326,9 +327,6 @@ def fetch_shodan_http_batch(
         - html_result: {fqdn: html} 字典
         - product_result: {fqdn: [product1, product2, ...]} 字典
     """
-    import shodan
-    import time
-
     html_result: dict[str, str] = {}
     product_result: dict[str, list[str]] = {}
 
@@ -337,48 +335,32 @@ def fetch_shodan_http_batch(
         return html_result, product_result
 
     workers = max(1, min(int(max_workers), len(clean_subdomains)))
-    rate_lock = threading.Lock()
-    last_request_ts = 0.0
-    max_retries = 3
+    worker_state = threading.local()
+    worker_clients: list[ShodanClient] = []
+    worker_clients_lock = threading.Lock()
+
+    def _init_worker() -> None:
+        client = ShodanClient(api_key)
+        worker_state.client = client
+        with worker_clients_lock:
+            worker_clients.append(client)
 
     def _fetch_single(subdomain: str) -> tuple[str, Optional[str], list[str]]:
-        nonlocal last_request_ts
-        api = shodan.Shodan(api_key)
+        api = worker_state.client
         subdomain = subdomain.strip().lower()
         known_ips = (known_ips_by_subdomain or {}).get(subdomain, set())
 
         query = f'hostname:"{subdomain}"'
         logger.debug(f"Shodan HTTP 查詢: {query}")
 
-        attempt = 0
-        while attempt <= max_retries:
-            try:
-                # Global throttle across all workers: max 1 request/sec
-                with rate_lock:
-                    now = time.monotonic()
-                    wait_for = 1.0 - (now - last_request_ts)
-                    if wait_for > 0:
-                        time.sleep(wait_for)
-                    last_request_ts = time.monotonic()
-
-                search_result = api.search(query)
-                break
-            except shodan.APIError as e:
-                msg = str(e).lower()
-                is_rate_limit = "rate limit" in msg or "throttle" in msg
-                attempt += 1
-                if is_rate_limit and attempt <= max_retries:
-                    backoff = min(2 ** attempt, 8)
-                    logger.warning(
-                        f"Shodan rate limit ({subdomain})，{backoff}s 後重試 ({attempt}/{max_retries})"
-                    )
-                    time.sleep(backoff)
-                    continue
-                logger.error(f"Shodan API 錯誤 ({subdomain}): {e}")
-                return subdomain, None, []
-            except Exception as e:
-                logger.error(f"查詢失敗 ({subdomain}): {e}")
-                return subdomain, None, []
+        try:
+            search_result = api.search(query)
+        except shodan.APIError as e:
+            logger.error(f"Shodan API 錯誤 ({subdomain}): {e}")
+            return subdomain, None, []
+        except Exception as e:
+            logger.error(f"查詢失敗 ({subdomain}): {e}")
+            return subdomain, None, []
 
         try:
             total = search_result.get("total", 0)
@@ -436,14 +418,18 @@ def fetch_shodan_http_batch(
             logger.error(f"查詢失敗 ({subdomain}): {e}")
             return subdomain, None, []
 
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_fetch_single, subdomain) for subdomain in clean_subdomains]
-        for future in as_completed(futures):
-            subdomain, combined_html, products = future.result()
-            if combined_html:
-                html_result[subdomain] = combined_html
-            if products:
-                product_result[subdomain] = products
+    try:
+        with ThreadPoolExecutor(max_workers=workers, initializer=_init_worker) as executor:
+            futures = [executor.submit(_fetch_single, subdomain) for subdomain in clean_subdomains]
+            for future in as_completed(futures):
+                subdomain, combined_html, products = future.result()
+                if combined_html:
+                    html_result[subdomain] = combined_html
+                if products:
+                    product_result[subdomain] = products
+    finally:
+        for client in worker_clients:
+            client.close()
 
     logger.info(f"[Shodan] 共取得 {len(html_result)} 個 html, {len(product_result)} 個 product")
     return html_result, product_result

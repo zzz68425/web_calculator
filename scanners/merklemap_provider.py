@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 import random
+from threading import Event, Lock, Thread
 import time
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +16,54 @@ from scanners.certificate_transparency import CertificateLookupError
 from utils.logger import get_logger
 
 logger = get_logger("scanners.merklemap_provider")
+_CERTIFICATE_PROGRESS_INTERVAL = 30.0
+
+
+class _CertificateProgress:
+    """Report progress while the caller waits for HTTP or a retry."""
+
+    def __init__(self, root: str, total: int):
+        self._root = root
+        self._total = total
+        self._completed = 0
+        self._hostname = "-"
+        self._page: int | None = None
+        self._status = "準備查詢"
+        self._lock = Lock()
+        self._stop = Event()
+        self._thread = Thread(target=self._log_progress, daemon=True)
+
+    def __enter__(self) -> _CertificateProgress:
+        self._thread.start()
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self._stop.set()
+        self._thread.join()
+
+    def start_hostname(self, hostname: str, completed: int) -> None:
+        with self._lock:
+            self._hostname = hostname
+            self._completed = completed
+            self._page = None
+            self._status = "準備查詢"
+
+    def set_request_status(self, page: int, status: str) -> None:
+        with self._lock:
+            self._page = page
+            self._status = status
+
+    def _log_progress(self) -> None:
+        while not self._stop.wait(_CERTIFICATE_PROGRESS_INTERVAL):
+            with self._lock:
+                completed, hostname, page, status = (
+                    self._completed, self._hostname, self._page, self._status
+                )
+            logger.info(
+                "[MerkleMap 進度] %s 已處理 %d/%d（含失敗），目前主機=%s，page=%s，%s",
+                self._root, completed, self._total, hostname,
+                page if page is not None else "-", status,
+            )
 
 
 class MerkleMapProvider:
@@ -128,32 +177,34 @@ class MerkleMapProvider:
 
         active_names: set[str] = set()
         failures: dict[str, str] = {}
-        for index, hostname in enumerate(normalized_candidates, start=1):
-            try:
-                certificates = self._list_certificates(hostname)
-            except (requests.RequestException, ValueError) as exc:
-                logger.warning(
-                    f"[MerkleMap] {hostname} 詳細憑證查詢失敗 "
-                    f"({index}/{len(normalized_candidates)}): {exc}"
-                )
-                failures[hostname] = str(exc)
-                continue
+        with _CertificateProgress(root, len(normalized_candidates)) as progress:
+            for index, hostname in enumerate(normalized_candidates, start=1):
+                progress.start_hostname(hostname, completed=index - 1)
+                try:
+                    certificates = self._list_certificates(hostname, progress=progress)
+                except (requests.RequestException, ValueError) as exc:
+                    logger.warning(
+                        f"[MerkleMap] {hostname} 詳細憑證查詢失敗 "
+                        f"({index}/{len(normalized_candidates)}): {exc}"
+                    )
+                    failures[hostname] = str(exc)
+                    continue
 
-            active_certificates = [
-                certificate
-                for certificate in certificates
-                if self._is_certificate_active(certificate)
-            ]
-            if not active_certificates:
-                continue
+                active_certificates = [
+                    certificate
+                    for certificate in certificates
+                    if self._is_certificate_active(certificate)
+                ]
+                if not active_certificates:
+                    continue
 
-            active_names.add(hostname)
-            for certificate in active_certificates:
-                common_name = self._normalize_certificate_name(
-                    certificate.get("subject_common_name")
-                )
-                if common_name and self._is_in_scope(common_name, root):
-                    active_names.add(common_name)
+                active_names.add(hostname)
+                for certificate in active_certificates:
+                    common_name = self._normalize_certificate_name(
+                        certificate.get("subject_common_name")
+                    )
+                    if common_name and self._is_in_scope(common_name, root):
+                        active_names.add(common_name)
 
         if failures:
             raise CertificateLookupError(
@@ -230,12 +281,15 @@ class MerkleMapProvider:
         self._search_cache[root_domain] = list(hostnames)
         return hostnames
 
-    def _list_certificates(self, hostname: str) -> list[dict[str, Any]]:
+    def _list_certificates(
+        self, hostname: str, *, progress: _CertificateProgress
+    ) -> list[dict[str, Any]]:
         if hostname in self._certificate_cache:
             return list(self._certificate_cache[hostname])
 
         certificates: list[dict[str, Any]] = []
         seen: set[str] = set()
+        seen_pages: set[frozenset[str]] = set()
         page = 0
 
         while True:
@@ -243,6 +297,7 @@ class MerkleMapProvider:
                 f"{self.API_BASE}/certificates/{quote(hostname, safe='')}",
                 params={"page": page},
                 allow_not_found=True,
+                progress=progress,
             )
             if payload is None:
                 if page > 0:
@@ -254,10 +309,12 @@ class MerkleMapProvider:
             if not isinstance(rows, list):
                 raise ValueError(f"MerkleMap {hostname} 憑證回傳缺少 certificates array")
 
+            page_keys: set[str] = set()
             for certificate in rows:
                 if not isinstance(certificate, dict):
                     continue
                 key = self._certificate_key(certificate)
+                page_keys.add(key)
                 if key in seen:
                     continue
                 seen.add(key)
@@ -265,6 +322,10 @@ class MerkleMapProvider:
 
             if not rows or not payload.get("has_next_page"):
                 break
+            signature = frozenset(page_keys)
+            if signature in seen_pages:
+                raise ValueError(f"詳細憑證分頁重複（page={page}），結果可能不完整")
+            seen_pages.add(signature)
             if self.max_pages is not None and page + 1 >= self.max_pages:
                 raise ValueError(
                     f"[MerkleMap] {hostname} 憑證已達頁數上限 {self.max_pages}，"
@@ -281,35 +342,45 @@ class MerkleMapProvider:
         *,
         params: dict[str, Any],
         allow_not_found: bool = False,
+        progress: _CertificateProgress | None = None,
     ) -> Any:
+        def set_status(status: str) -> None:
+            if progress is not None:
+                progress.set_request_status(params["page"], status)
+
         for attempt in range(1, self.max_retries + 1):
+            attempt_label = f"第 {attempt}/{self.max_retries} 次嘗試"
+            set_status(f"等待發送（{attempt_label}）")
             self._wait_for_rate_limit()
+            set_status(f"查詢中（{attempt_label}）")
             try:
                 self.request_count += 1
                 request_kind = "search" if url.endswith("/search") else "certificates"
                 self.request_counts[request_kind] += 1
                 response = self.session.get(url, params=params, timeout=self.timeout)
                 self._last_request_at = time.monotonic()
-            except requests.RequestException:
+            except requests.RequestException as exc:
                 if attempt >= self.max_retries:
                     raise
-                self._sleep(self._retry_delay(None, attempt))
-                continue
+                reason = type(exc).__name__
+                retry_delay = self._retry_delay(None, attempt)
+            else:
+                status_code = response.status_code
+                if allow_not_found and status_code == 404:
+                    return None
+                if status_code in self.TRANSIENT_STATUS_CODES and attempt < self.max_retries:
+                    reason = f"HTTP {status_code}"
+                    retry_delay = self._retry_delay(response, attempt)
+                else:
+                    set_status(f"處理回應（HTTP {status_code}，{attempt_label}）")
+                    response.raise_for_status()
+                    try:
+                        return response.json()
+                    except ValueError as exc:
+                        raise ValueError("MerkleMap API 回傳無法解析為 JSON") from exc
 
-            if allow_not_found and response.status_code == 404:
-                return None
-            if (
-                response.status_code in self.TRANSIENT_STATUS_CODES
-                and attempt < self.max_retries
-            ):
-                self._sleep(self._retry_delay(response, attempt))
-                continue
-
-            response.raise_for_status()
-            try:
-                return response.json()
-            except ValueError as exc:
-                raise ValueError("MerkleMap API 回傳無法解析為 JSON") from exc
+            set_status(f"等待重試（{attempt_label}失敗，{reason}，等待 {retry_delay:.2f}s）")
+            self._sleep(retry_delay)
 
         raise RuntimeError("MerkleMap request retry loop ended unexpectedly")
 

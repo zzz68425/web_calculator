@@ -309,13 +309,13 @@ def fetch_shodan_http_batch(
     delay: float = 1.0,
     known_ips_by_subdomain: Optional[dict[str, Set[str]]] = None,
     max_workers: int = 6,
-) -> tuple[dict[str, str], dict[str, list[str]]]:
+) -> tuple[dict[str, str], dict[str, list[tuple[str, int | None]]]]:
     """
     對每個 subdomain 查詢 Shodan 取得 http.html 和 product 內容
     
     查詢: hostname:"{subdomain}"
     從回傳的 matches[].http.html 取得 HTML 內容
-    從回傳的 matches[].product 取得 product 內容
+    從同一筆 match 取得 product 與 port
     
     Args:
         api_key: Shodan API Key
@@ -325,10 +325,10 @@ def fetch_shodan_http_batch(
     Returns:
         (html_result, product_result) 兩個字典
         - html_result: {fqdn: html} 字典
-        - product_result: {fqdn: [product1, product2, ...]} 字典
+        - product_result: {fqdn: [(product, port), ...]} 字典
     """
     html_result: dict[str, str] = {}
-    product_result: dict[str, list[str]] = {}
+    product_result: dict[str, list[tuple[str, int | None]]] = {}
 
     clean_subdomains = list(dict.fromkeys((s or "").strip().lower() for s in subdomains if (s or "").strip()))
     if not clean_subdomains:
@@ -345,7 +345,7 @@ def fetch_shodan_http_batch(
         with worker_clients_lock:
             worker_clients.append(client)
 
-    def _fetch_single(subdomain: str) -> tuple[str, Optional[str], list[str]]:
+    def _fetch_single(subdomain: str) -> tuple[str, Optional[str], list[tuple[str, int | None]]]:
         api = worker_state.client
         subdomain = subdomain.strip().lower()
         known_ips = (known_ips_by_subdomain or {}).get(subdomain, set())
@@ -373,7 +373,7 @@ def fetch_shodan_http_batch(
 
             # 合併所有 matches 的 http.html 和 product
             html_parts: list[str] = []
-            products: list[str] = []
+            products: list[tuple[str, int | None]] = []
             relevant_matches = 0
             for match in search_result.get("matches", []):
                 if not _match_belongs_to_target(match, subdomain, known_ips=known_ips):
@@ -388,10 +388,12 @@ def fetch_shodan_http_batch(
                     if html:
                         html_parts.append(html)
                 
-                # 取得 product
                 product = match.get("product", "")
-                if product and product not in products:
-                    products.append(product)
+                if product:
+                    port = match.get("port")
+                    product_entry = (product, port if type(port) is int else None)
+                    if product_entry not in products:
+                        products.append(product_entry)
 
             if total and relevant_matches == 0:
                 logger.warning(

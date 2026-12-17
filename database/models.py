@@ -332,6 +332,7 @@ class Shodan_product(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     domain_id: Mapped[int] = mapped_column(ForeignKey("domain.id", ondelete="CASCADE"), nullable=False)
     product: Mapped[str] = mapped_column(String, nullable=True)  # Shodan product 欄位內容
+    port: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # 關聯到 Domain（多對一）
     domain: Mapped["Domain"] = relationship("Domain", back_populates="shodan_products")

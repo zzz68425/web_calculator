@@ -1,5 +1,6 @@
 # database/repository.py
 from __future__ import annotations
+from collections.abc import Mapping, Sequence
 from typing import Optional, Tuple, List
 from datetime import datetime
 
@@ -24,6 +25,7 @@ class DatabaseManagerORM:
 
     def _init_database(self) -> None:
         Base.metadata.create_all(self.engine)
+        self._migrate_shodan_product_schema()
         self._migrate_dns_zone_schema()
         
         logger.info(f"已建立/確認資料表（ORM）：{self.db_path}")
@@ -39,6 +41,14 @@ class DatabaseManagerORM:
                     logger.info(f"area 初始化匯入：{inserted} 筆（來源: {csv_path}）")
         except Exception as e:
             logger.warning(f"初始化匯入 area 失敗：{e}")
+
+    def _migrate_shodan_product_schema(self) -> None:
+        with self.engine.begin() as conn:
+            # Serialize the column check and ALTER across concurrent startups.
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            columns = conn.exec_driver_sql("PRAGMA table_info(shodan_product)").fetchall()
+            if all(column[1] != "port" for column in columns):
+                conn.exec_driver_sql("ALTER TABLE shodan_product ADD COLUMN port INTEGER")
 
     def _migrate_dns_zone_schema(self) -> None:
         with self.engine.begin() as conn:
@@ -1375,7 +1385,7 @@ class DatabaseManagerORM:
         
         return False, ""
     
-    def save_shodan_product(self, fqdn: str, product: str) -> bool:
+    def save_shodan_product(self, fqdn: str, product: str, port: int | None = None) -> bool:
         """
         儲存 Shodan product 資料到 shodan_product 資料表
         並檢查是否為 IoT 設備，若是則標記 iot_type
@@ -1383,6 +1393,7 @@ class DatabaseManagerORM:
         Args:
             fqdn: 完整域名
             product: Shodan product 欄位內容
+            port: Shodan 回傳的服務連接埠，未提供時為 None
         
         Returns:
             是否成功儲存
@@ -1397,7 +1408,8 @@ class DatabaseManagerORM:
                 # 儲存 product 內容
                 record = Shodan_product(
                     domain_id=domain.id,
-                    product=product
+                    product=product,
+                    port=port,
                 )
                 session.add(record)
                 
@@ -1420,20 +1432,23 @@ class DatabaseManagerORM:
                 logger.error(f"儲存 {fqdn} shodan_product 失敗: {e}")
                 return False
     
-    def save_shodan_product_batch(self, product_data: dict[str, list[str]]) -> int:
+    def save_shodan_product_batch(
+        self, product_data: Mapping[str, Sequence[str | tuple[str, int | None]]]
+    ) -> int:
         """
         批次儲存多個 FQDN 的 Shodan product 資料
         
         Args:
-            product_data: {fqdn: [product1, product2, ...]} 的字典
+            product_data: 每個 FQDN 對應的 (product, port) 清單，相容僅提供產品名稱的資料
         
         Returns:
             成功儲存的筆數
         """
         saved_count = 0
         for fqdn, products in product_data.items():
-            for product in products:
-                if product and self.save_shodan_product(fqdn, product):
+            for entry in products:
+                product, port = (entry, None) if isinstance(entry, str) else entry
+                if product and self.save_shodan_product(fqdn, product, port):
                     saved_count += 1
         
         logger.info(f"批次儲存 shodan_product 完成，共 {saved_count} 筆")
